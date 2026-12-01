@@ -1,0 +1,73 @@
+name: strata-inkling
+services:
+  llm:
+    # Strata 0.2.20's CUDA 13 image with the patched strata-inkling 0.1.66 engine and the patched server files that
+    # build-linux.sh writes to ./engine and ./serve.
+    # Strata's launcher only knows its own packs by name and replaces the engine with the newest release when it
+    # starts, so the server is started directly with config.json.
+    image: ghcr.io/niko1221/strata:0.2.20-cuda13@sha256:907df2c6dde819b9b3057bf74ed21ea158da83c32adbbfb90dd711513c63d55f
+    entrypoint: ["/opt/strata/terminal/python/bin/python3", "-m", "serve.server"]
+    command: ["--engine", "strata", "--config", "/etc/strata/config.json", "--host", "0.0.0.0", "--port", "8080",
+              "--parallel", "1"]
+    working_dir: /opt/strata/terminal
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-25369}:8080"
+    devices:
+      - nvidia.com/gpu=all
+    environment:
+      # The server always requires a key; it is in .env (gitignored).
+      STRATA_API_KEY: ${STRATA_API_KEY:?Set STRATA_API_KEY in .env}
+    volumes:
+      # The model pack and the vision pack (see README.md).
+      - type: bind
+        source: ./models
+        target: /models
+        read_only: true
+      # config.json: 12 layers per card (one count per card): each card holds 4 of the 8 full-context attention passes
+      # (layers 11 and 17 run 3 times), so the KV cache fits on the cards; the automatic split put 7 of them on the
+      # first card, which ran out at about 385K tokens. kv k8v8: 8-bit keys and values. lib_dirs: the CUDA libraries of
+      # the image's own engine.
+      - type: bind
+        source: ./config.json
+        target: /etc/strata/config.json
+        read_only: true
+      - type: bind
+        source: ./engine/strata-inkling
+        target: /opt/strata/engine-patched/strata-inkling
+        read_only: true
+      # The conversation cache (--kv-save): one conversation is kept. Do not delete or edit it while the engine runs.
+      - type: bind
+        source: ./kv-cache
+        target: /kv-cache
+      # Strata's server with patches/0002: thinking on for Inkling (0.2.20 serves it with thinking always off; this
+      # honours the client's reasoning effort and returns the thinking as reasoning_content), and the thinking limit,
+      # which 0.2.20 ignores for Inkling, counted and closed in Inkling's own tokens.
+      - type: bind
+        source: ./serve/frontend.py
+        target: /opt/strata/terminal/serve/frontend.py
+        read_only: true
+      - type: bind
+        source: ./serve/inkling_dialect.py
+        target: /opt/strata/terminal/serve/inkling_dialect.py
+        read_only: true
+      - type: bind
+        source: ./serve/server.py
+        target: /opt/strata/terminal/serve/server.py
+        read_only: true
+      # The tokenizer folder Strata reads (data/tokenizer) and the engine log (data/engine.log).
+      - type: bind
+        source: ./data
+        target: /data
+    ulimits:
+      memlock: -1
+    shm_size: 2gb
+    init: true
+    healthcheck:
+      disable: true
+    stop_grace_period: 2m
+    restart: "no"
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"

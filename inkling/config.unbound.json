@@ -1,0 +1,41 @@
+{
+ "exe": "/opt/strata/engine-patched/strata-inkling",
+ "args": [
+  "--native",
+  "/models/Inkling-2-Mini-Unbound-v3.1-SQ-20.strata",
+  "--max-context",
+  "500000",
+  "--vision",
+  "/models/Inkling-2-Mini-Vision.strata",
+  "--gpus",
+  "2",
+  "--kv",
+  "k8v8",
+  "--layer-split",
+  "12,12",
+  "--kv-save",
+  "/kv-cache"
+ ],
+ "cwd": "/opt/strata/terminal",
+ "tokenizer": "/data/tokenizer",
+ "model_name": "inkling-2-mini-unbound",
+ "arch": "inkling2_loop",
+ "log": "/data/engine.log",
+ "lib_dirs": [
+  "/opt/strata/components/shapes/inkling2/engine/0.1.66-linux-x86_64-cuda-cuda13"
+ ],
+ "port": 8080,
+ "drafting": "dspark",
+ "sampling": {
+  "temperature": 0.6,
+  "top_p": 1.0
+ },
+ "reasoning_effort": "high",
+ "reasoning_budget_tokens": 4096,
+ "parallel": 1,
+ "gpu": [
+  0,
+  1
+ ],
+ "gpus_asked": true
+}

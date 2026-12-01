@@ -1,0 +1,12 @@
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -939,7 +939,7 @@ server_tokens process_mtmd_prompt(
+     for (auto & file : files) {
+         auto out = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), is_placeholder, init_opt);
+         if (!out.bitmap) {
+-            throw std::runtime_error("Failed to load image or audio file");
++            throw std::invalid_argument("Failed to load image or audio file");
+         }
+         bitmaps.entries.emplace_back(out.bitmap);
+         if (out.video_ctx) {

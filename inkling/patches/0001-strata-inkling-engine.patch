@@ -1,0 +1,1430 @@
+diff --git a/engine/src/inkling2/cuda/ink_cuda_backend.cu b/engine/src/inkling2/cuda/ink_cuda_backend.cu
+index bb9b322..e447ed8 100644
+--- a/engine/src/inkling2/cuda/ink_cuda_backend.cu
++++ b/engine/src/inkling2/cuda/ink_cuda_backend.cu
+@@ -10,6 +10,7 @@
+ #include "ink_dspark.cuh"
+ #include "ink_runner.cuh"
+ #include "ink_spec.cuh"
++#include "ink_vision_cuda.cuh"
+ #include "strata/core/volta_forever.hpp"
+ 
+ #include <algorithm>
+@@ -78,6 +79,8 @@ public:
+     int effective_max_ctx() const override { return initialized_ ? eff_max_ctx_ : 0; }
+ 
+     bool dspark_ready() const override { return initialized_ && dspark_ && dspark_->ready; }
++    // 16 chunks per prefill step when the two-GPU pipeline runs (it needs several chunks in flight to fill both GPUs).
++    int prefill_step_tokens(int chunk) const override { return (initialized_ && runner_ && runner_->pipe_available()) ? chunk * 16 : chunk; }
+ 
+     std::string device_info() const override { return dev_info_; }
+ 
+@@ -103,6 +106,7 @@ public:
+ 
+     bool init(const InkModelFile& mf, const BackendOpts& opts, std::string& err) override {
+         cleanup();
++        vision_path_ = opts.vision_path;
+         int n_dev = 0;
+         cudaError_t ce = cudaGetDeviceCount(&n_dev);
+         if (ce != cudaSuccess || n_dev <= 0) {
+@@ -451,6 +455,138 @@ public:
+         return true;
+     }
+ 
++
++    // ---- Slot cache save/restore (records per position + slot state); see InkBackend::kv_layout ----
++    // Not offered with DSpark: its context cache is not part of the saved state.
++    // Each array of a visit: device pointer, mapped host pointer (global visits past dev_cap), bytes per position.
++    struct KvArr { uint8_t* dev; uint8_t* host; size_t pb; };
++    static int kv_arrays(const strata::ink::InkKvVisitDesc& kv, KvArr out[4]) {
++        using namespace strata::ink;
++        if (kv.kv_fmt == 0) {
++            out[0] = {(uint8_t*)kv.k_f16, (uint8_t*)kv.h_k_f16, (size_t)kInkKVDim * 2};
++            out[1] = {(uint8_t*)kv.v_f16, (uint8_t*)kv.h_v_f16, (size_t)kInkKVDim * 2};
++            return 2;
++        }
++        out[0] = {kv.k_f8, kv.h_k_f8, (size_t)kInkKVDim};
++        out[1] = {kv.v_f8, kv.h_v_f8, (size_t)(kv.kv_fmt == 3 ? kInkKVDim / 2 : kInkKVDim)};
++        out[2] = {(uint8_t*)kv.k_sc, (uint8_t*)kv.h_k_sc, (size_t)kInkKVHeads * 4};
++        out[3] = {(uint8_t*)kv.v_sc, (uint8_t*)kv.h_v_sc, (size_t)kInkKVHeads * 4};
++        return 4;
++    }
++
++    std::string kv_layout() const override {
++        if (!initialized_ || dspark_) return {};
++        int n_glob = 0, swa_cap = 0, fmt = -1;
++        for (int v = 0; v < strata::ink::kInkVisits; ++v) {
++            const auto& kv = runner_->kv_desc[v];
++            fmt = kv.kv_fmt;
++            if (kv.is_swa) swa_cap = kv.cap_pos; else ++n_glob;
++        }
++        return "ink2-cuda kv_fmt=" + std::to_string(fmt) + " global=" + std::to_string(n_glob) +
++               " swa_ring=" + std::to_string(swa_cap) + " swa_win=" + std::to_string(strata::ink::kInkSwaWin) +
++               " slots=" + std::to_string(max_slots_);
++    }
++
++    size_t kv_record_bytes() const override {
++        size_t n = 0;
++        for (int v = 0; v < strata::ink::kInkVisits; ++v) {
++            const auto& kv = runner_->kv_desc[v];
++            if (kv.is_swa) continue;
++            KvArr a[4];
++            const int na = kv_arrays(kv, a);
++            for (int i = 0; i < na; ++i) n += a[i].pb;
++        }
++        return n;
++    }
++
++    // Copy positions [a,b) of `slot` between one global-visit array and buf (positions contiguous).
++    static void kv_glob_copy(const strata::ink::InkKvVisitDesc& kv, const KvArr& ar, int slot, int a, int b, uint8_t* buf, bool to_buf) {
++        const bool split = kv.host_cap > 0;
++        const int dev_stride = split ? kv.dev_cap : kv.cap_pos;
++        const int b_dev = split ? std::min(b, kv.dev_cap) : b;
++        if (b_dev > a) {
++            uint8_t* d = ar.dev + ((size_t)slot * dev_stride + a) * ar.pb;
++            const size_t n = (size_t)(b_dev - a) * ar.pb;
++            if (to_buf) INK_CK(cudaMemcpy(buf, d, n, cudaMemcpyDeviceToHost));
++            else        INK_CK(cudaMemcpy(d, buf, n, cudaMemcpyHostToDevice));
++        }
++        if (split && b > kv.dev_cap) {
++            const int ha = std::max(a, kv.dev_cap);
++            uint8_t* h = ar.host + ((size_t)slot * kv.host_cap + (ha - kv.dev_cap)) * ar.pb;
++            uint8_t* p = buf + (size_t)(ha - a) * ar.pb;
++            const size_t n = (size_t)(b - ha) * ar.pb;
++            if (to_buf) std::memcpy(p, h, n); else std::memcpy(h, p, n);
++        }
++    }
++
++    bool kv_records_io(int slot, int a, int b, uint8_t* rec, bool get) {
++        if (!initialized_ || slot < 0 || slot >= max_slots_ || a < 0 || b <= a) return false;
++        if (!get && !runner_->ensure_global_kv_cap(b)) return false;
++        const size_t R = kv_record_bytes();
++        const int n = b - a;
++        std::vector<uint8_t> tmp;
++        size_t off = 0;
++        for (int v = 0; v < strata::ink::kInkVisits; ++v) {
++            const auto& kv = runner_->kv_desc[v];
++            if (kv.is_swa) continue;
++            KvArr ar[4];
++            const int na = kv_arrays(kv, ar);
++            for (int i = 0; i < na; ++i) {
++                const size_t pb = ar[i].pb;
++                tmp.resize((size_t)n * pb);
++                if (!get) for (int k = 0; k < n; ++k) std::memcpy(tmp.data() + (size_t)k * pb, rec + (size_t)k * R + off, pb);
++                kv_glob_copy(kv, ar[i], slot, a, b, tmp.data(), get);
++                if (get) for (int k = 0; k < n; ++k) std::memcpy(rec + (size_t)k * R + off, tmp.data() + (size_t)k * pb, pb);
++                off += pb;
++            }
++        }
++        return true;
++    }
++    bool kv_get_records(int slot, int a, int b, uint8_t* out) override { return kv_records_io(slot, a, b, out, true); }
++    bool kv_put_records(int slot, int a, int b, const uint8_t* in) override { return kv_records_io(slot, a, b, const_cast<uint8_t*>(in), false); }
++
++    // Sliding-window rings over positions [len - window, len) and the ShortConv rows, in a fixed order.
++    bool kv_state_io(int slot, int len, std::vector<uint8_t>* out, const std::vector<uint8_t>* in) {
++        using namespace strata::ink;
++        if (!initialized_ || slot < 0 || slot >= max_slots_ || len <= 0) return false;
++        const int s0 = std::max(0, len - kInkSwaWin);
++        const int np = len - s0;
++        size_t off = 0;
++        auto io = [&](uint8_t* dev, size_t n) {
++            if (out) { out->resize(off + n); INK_CK(cudaMemcpy(out->data() + off, dev, n, cudaMemcpyDeviceToHost)); }
++            else {
++                if (off + n > in->size()) return false;
++                INK_CK(cudaMemcpy(dev, in->data() + off, n, cudaMemcpyHostToDevice));
++            }
++            off += n;
++            return true;
++        };
++        if (out) out->clear();
++        for (int v = 0; v < kInkVisits; ++v) {
++            const auto& kv = runner_->kv_desc[v];
++            if (!kv.is_swa) continue;
++            KvArr ar[4];
++            const int na = kv_arrays(kv, ar);
++            const int cap = kv.cap_pos;
++            const int p0 = s0 % cap;
++            const int seg1 = std::min(np, cap - p0);
++            const int seg2 = np - seg1;
++            for (int i = 0; i < na; ++i) {
++                uint8_t* base = ar[i].dev + (size_t)slot * cap * ar[i].pb;
++                if (!io(base + (size_t)p0 * ar[i].pb, (size_t)seg1 * ar[i].pb)) return false;
++                if (seg2 > 0 && !io(base, (size_t)seg2 * ar[i].pb)) return false;
++            }
++        }
++        for (int v = 0; v < kInkVisits; ++v) {
++            for (int sub = 0; sub < 4; ++sub) {
++                if (!io((uint8_t*)runner_->sconv_slot_ptr(v, sub, slot), (size_t)3 * InkCudaRunner::kSconvLen[sub] * sizeof(float))) return false;
++            }
++        }
++        return out || off == in->size();
++    }
++    bool kv_get_state(int slot, int len, std::vector<uint8_t>& out) override { return kv_state_io(slot, len, &out, nullptr); }
++    bool kv_put_state(int slot, int len, const std::vector<uint8_t>& in) override { return kv_state_io(slot, len, nullptr, &in); }
++
+     void snapshot_slot(int slot) override {
+         if (!initialized_ || slot < 0 || slot >= max_slots_ || model_.ls_active || !d_sconv_snap_) return;
+         strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+@@ -585,6 +721,38 @@ public:
+         // Helper: run a contiguous single-slot sequence (chunked to runner_->max_batch if needed!)
+         auto run_single_slot_seq = [&](int slot, const std::vector<int>& idxs) {
+             const int total_m = (int)idxs.size();
++            // Several text-only chunks on a two-GPU layer split: run them pipelined across both GPUs.
++            if (total_m > runner_->max_batch && !taps_out && !snap_active_[slot] && runner_->pipe_available()) {
++                const int p0 = batch.pos[idxs[0]];
++                const int last_off = ((total_m - 1) / runner_->max_batch) * runner_->max_batch;
++                bool ok = true;
++                for (int k = 0; k < total_m && ok; ++k) {
++                    const int oi = idxs[k];
++                    if (batch.pos[oi] != p0 + k) ok = false;
++                    if (batch.img_embeds && oi < (int)batch.img_embed_idx.size() && batch.img_embed_idx[oi] >= 0) ok = false;
++                    if (k < last_off && out_row[oi] >= 0) ok = false;
++                }
++                if (ok) {
++                    std::vector<int32_t> toks(total_m);
++                    for (int k = 0; k < total_m; ++k) toks[k] = batch.token_ids[idxs[k]];
++                    const bool want_taps = batch.capture_taps && dspark_ && dspark_->ready && slot == 0;
++                    const int last_M = runner_->forward_seq_pipelined(toks.data(), p0, total_m, slot, want_taps,
++                        [&](float* const* taps, int cp0, int cM) {
++                            if (want_taps && cp0 + cM <= dspark_->max_ctx) {
++                                dspark_->ingest_taps_from(taps, cp0, cM);
++                                dspark_slot_ = 0;
++                            }
++                        });
++                    const int base = total_m - last_M;
++                    std::vector<int> loc_idx, dst_rows;
++                    for (int k = 0; k < last_M; ++k) {
++                        const int oi = idxs[base + k];
++                        if (out_row[oi] >= 0) { loc_idx.push_back(k); dst_rows.push_back(out_row[oi]); }
++                    }
++                    emit_selected_logits(loc_idx, dst_rows);
++                    return;
++                }
++            }
+             int off = 0;
+             while (off < total_m) {
+                 const int M = std::min(total_m - off, runner_->max_batch);
+@@ -846,6 +1014,14 @@ public:
+         return true;
+     }
+ 
++    // Vision ViT on the first GPU (loaded at the first picture); false makes the server use the CPU ViT.
++    bool encode_image(const ImageRec& img, std::vector<float>& out_embeds, std::string& err) override {
++        if (vision_path_.empty()) return false;
++        if (!vit_) vit_ = std::make_unique<vitcuda::CudaVisionEncoder>();
++        if (!vit_->loaded && !vit_->load(vision_path_, gpu_id_, err)) return false;
++        return vit_->encode(img, out_embeds, err);
++    }
++
+ private:
+     void ensure_pinned_logits(int nw, int V) {
+         if (nw <= h_logits_cap_ && h_logits_pin_) return;
+@@ -855,6 +1031,7 @@ private:
+     }
+ 
+     void cleanup() {
++        vit_.reset();
+         if (dspark_) { dspark_->free_all(); dspark_.reset(); }
+         if (runner_) { runner_->free_all(); runner_.reset(); }
+         if (d_sconv_snap_) { cudaFree(d_sconv_snap_); d_sconv_snap_ = nullptr; }
+@@ -885,6 +1062,8 @@ private:
+     int dspark_slot_ = -1;
+     KvDtype kv_dtype_ = KvDtype::FP16;
+     std::string dev_info_;
++    std::string vision_path_;
++    std::unique_ptr<vitcuda::CudaVisionEncoder> vit_;
+ 
+     strata::ink::InkCudaModel model_;
+     std::unique_ptr<strata::ink::InkCudaRunner> runner_;
+diff --git a/engine/src/inkling2/cuda/ink_dspark.cuh b/engine/src/inkling2/cuda/ink_dspark.cuh
+index f28ed56..c905753 100644
+--- a/engine/src/inkling2/cuda/ink_dspark.cuh
++++ b/engine/src/inkling2/cuda/ink_dspark.cuh
+@@ -203,6 +203,11 @@ __global__ void __launch_bounds__(128) k_dspark_block_attn(
+     }
+ }
+ 
++__global__ void k_dspark_fill_pos(int32_t* __restrict__ pos, int p0, int n) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < n) pos[i] = p0 + i;
++}
++
+ __global__ void __launch_bounds__(256) k_dspark_fill_mask(
+     const float* __restrict__ mask_e,
+     float* __restrict__ dst_cur,
+@@ -1436,8 +1441,7 @@ struct InkDSpark {
+     void ingest_taps_from(float* const taps[4], int p0, int M) {
+         if (!ready || M <= 0) return;
+         if (!ensure_ctx_cap(p0 + M)) return;
+-        for (int i = 0; i < M; ++i) h_pos_pin[i] = p0 + i;
+-        INK_CK(cudaMemcpyAsync(d_pos, h_pos_pin, (size_t)M * 4, cudaMemcpyHostToDevice, r.st));
++        k_dspark_fill_pos<<<(M + 255) / 256, 256, 0, r.st>>>(d_pos, p0, M);
+         const float* fw = (const float*)m.trunk_ptr("dspark.fuse_weight");
+ 
+         for (int il = 0; il < 3; ++il) {
+diff --git a/engine/src/inkling2/cuda/ink_runner.cuh b/engine/src/inkling2/cuda/ink_runner.cuh
+index 5cce0a8..653a080 100644
+--- a/engine/src/inkling2/cuda/ink_runner.cuh
++++ b/engine/src/inkling2/cuda/ink_runner.cuh
+@@ -2434,17 +2434,21 @@ struct InkCudaRunner {
+         return true;
+     }
+ 
++    // ShortConv state per visit: 4 sub-blocks (offset, channels); each holds 3 rows per slot.
++    static constexpr int kSconvOff[4] = {0, kInkKVDim, 2 * kInkKVDim, 2 * kInkKVDim + kInkHidden};
++    static constexpr int kSconvLen[4] = {kInkKVDim, kInkKVDim, kInkHidden, kInkHidden};
++    float* sconv_slot_ptr(int v, int sub, int slot) const {
++        return d_sconv_pool[v] + (size_t)kSconvOff[sub] * 3 * max_slots + (size_t)slot * 3 * kSconvLen[sub];
++    }
++
+     void reset_slot(int slot) {
+-        constexpr int c_off[4] = {0, kInkKVDim, 2 * kInkKVDim, 2 * kInkKVDim + kInkHidden};
+-        constexpr int c_len[4] = {kInkKVDim, kInkKVDim, kInkHidden, kInkHidden};
+         for (int v = 0; v < kInkVisits; ++v) {
+             const int ip = ink_visit_phys(v);
+             const int s = m.ls_active ? m.layer_owner[ip] : 0;
+             if (m.ls_active) cudaSetDevice(m.stage_gpu[s]);
+             cudaStream_t vst = m.ls_active ? ls_stages[s].st : st;
+             for (int st_i = 0; st_i < 4; ++st_i) {
+-                float* p = d_sconv_pool[v] + (size_t)c_off[st_i] * 3 * max_slots + (size_t)slot * 3 * c_len[st_i];
+-                INK_CK(cudaMemsetAsync(p, 0, (size_t)3 * c_len[st_i] * sizeof(float), vst));
++                INK_CK(cudaMemsetAsync(sconv_slot_ptr(v, st_i, slot), 0, (size_t)3 * kSconvLen[st_i] * sizeof(float), vst));
+             }
+         }
+         if (m.ls_active) cudaSetDevice(m.stage_gpu[cur_stage]);
+@@ -3403,6 +3407,350 @@ struct InkCudaRunner {
+         if (M == 1 && m.hybrid.active && m.n_host_experts > 0) m.hybrid.step_promote(m.d_sec4, m.d_experts, st);
+     }
+ 
++    // ---- Pipelined prefill over a two-GPU layer split: several chunks in flight ----
++    // A chunk's forward is the step list of emit_48_visits (embed, prelude visits, prelude save, three loop passes,
++    // coda, output mix); each step runs on the stage that owns its layer, and a segment is the run of steps up to the
++    // next stage change. Every round each chunk in flight enqueues its next segment, and a new chunk starts at most
++    // once per round, so a chunk always enqueues segment j after the previous chunk enqueued its segment j: on each
++    // stage stream a chunk's visit follows the previous chunk's same visit, which is what makes it see that chunk's
++    // KV, ShortConv and SWA state, while the other GPU works on the other chunk.
++    // Each context has its own state carried between visits on every stage (hidden state, block outputs, loop bank,
++    // positions), its own saved prelude, taps and pinned transfer buffer (GeForce cards have no peer access). Scratch
++    // used inside a visit stays shared: a stage stream runs one step at a time. A context's hops alternate direction
++    // and every chunk starts and ends on stage 0, so each hop's device-to-host copy runs on the copy stream that ran
++    // the previous hop's host-to-device copy, which keeps the transfer buffer and the stage's buffers in order.
++    enum PipeOpKind : uint8_t { kPipeEmbed, kPipeVisit, kPipeSavePrelude, kPipePassStart, kPipeFinal };
++    struct PipeOp { PipeOpKind kind; int stage; int visit; int ip; int pass; };
++    struct PipeCarry {
++        float* d_cur = nullptr;
++        float* d_bank_out = nullptr;
++        float* d_blocks[8] = {};
++        float* d_bank[4] = {};
++        float* d_tap[3] = {};   // taps taken on this stage (only stages other than 0), carried to stage 0
++        int32_t* d_pos = nullptr;
++    };
++    struct PipeCtx {
++        PipeCarry c[InkCudaModel::kMaxStages];
++        float* d_prelude = nullptr;
++        float* d_prelude_blocks[2] = {};
++        float* taps[4] = {};    // on stage 0, the layout DSpark ingests
++        uint8_t* h_bounce = nullptr;
++        cudaEvent_t evc[InkCudaModel::kMaxStages] = {};  // compute reached the hop
++        cudaEvent_t evx[InkCudaModel::kMaxStages] = {};  // hop copy finished
++        int chunk = -1, chunk_slot = 0, M = 0, p0 = 0, op = 0, stage = 0;
++        int n_blocks = 0, n_pre_blk = 0, n_bank = 0;
++        bool tap_pending[3] = {};
++        const float* block_ptrs[8] = {};
++        DepthStatePtrs bst{};
++    };
++    static constexpr int kPipeCtx = 3;  // chunks in flight
++    PipeCtx pipe_ctx_[kPipeCtx];
++    std::vector<PipeOp> pipe_ops_;
++    bool pipe_ready_ = false;
++    cudaStream_t pipe_cs_[InkCudaModel::kMaxStages] = {};  // per-stage copy streams for the hops
++    float* pipe_own_prelude_ = nullptr;
++    float* pipe_own_prelude_blocks_[2] = {};
++
++    bool pipe_available() const noexcept {
++        return m.ls_active && m.n_stages == 2 && !m.ep2_active && m.n_host_experts == 0 && max_passes_override == 0;
++    }
++
++    void pipe_init() {
++        if (pipe_ready_) return;
++        const size_t MB = (size_t)max_batch;
++        pipe_own_prelude_ = d_prelude;
++        for (int i = 0; i < 2; ++i) pipe_own_prelude_blocks_[i] = d_prelude_blocks[i];
++        for (int x = 0; x < kPipeCtx; ++x) {
++            PipeCtx& c = pipe_ctx_[x];
++            for (int s = 0; s < m.n_stages; ++s) {
++                INK_CK(cudaSetDevice(m.stage_gpu[s]));
++                PipeCarry& pc = c.c[s];
++                pc.d_cur = dalloc<float>(MB * kInkHidden);
++                pc.d_bank_out = dalloc<float>(MB * kInkHidden);
++                pc.d_pos = dalloc<int32_t>(MB);
++                for (int i = 0; i < 8; ++i) pc.d_blocks[i] = dalloc<float>(MB * kInkHidden);
++                for (int i = 0; i < 4; ++i) pc.d_bank[i] = dalloc<float>(MB * kInkHidden);
++                if (s > 0) for (int i = 0; i < 3; ++i) pc.d_tap[i] = dalloc<float>(MB * kInkHidden);
++                INK_CK(cudaEventCreateWithFlags(&c.evc[s], cudaEventDisableTiming));
++                INK_CK(cudaEventCreateWithFlags(&c.evx[s], cudaEventDisableTiming));
++                if (x == 0) INK_CK(cudaStreamCreateWithFlags(&pipe_cs_[s], cudaStreamNonBlocking));
++            }
++            INK_CK(cudaSetDevice(m.stage_gpu[0]));
++            c.d_prelude = dalloc<float>(MB * kInkHidden);
++            for (int i = 0; i < 2; ++i) c.d_prelude_blocks[i] = dalloc<float>(MB * kInkHidden);
++            for (int i = 0; i < 4; ++i) c.taps[i] = dalloc<float>(MB * kInkHidden);
++            INK_CK(cudaHostAlloc(&c.h_bounce, (size_t)17 * MB * kInkHidden * sizeof(float) + MB * sizeof(int32_t), cudaHostAllocPortable));
++        }
++        pipe_ops_.clear();
++        pipe_ops_.push_back({kPipeEmbed, 0, 0, 0, -1});
++        int visit = 0;
++        for (int ip = 0; ip < m.man.c.core_start; ++ip) pipe_ops_.push_back({kPipeVisit, m.layer_owner[ip], visit++, ip, -1});
++        pipe_ops_.push_back({kPipeSavePrelude, 0, 0, 0, -1});
++        for (int pass = 0; pass < m.man.c.num_passes; ++pass) {
++            if (pass > 0) pipe_ops_.push_back({kPipePassStart, 0, 0, 0, pass});
++            for (int ip = m.man.c.core_start; ip < m.man.c.core_end; ++ip) pipe_ops_.push_back({kPipeVisit, m.layer_owner[ip], visit++, ip, pass});
++        }
++        visit = 42;
++        for (int ip = m.man.c.core_end; ip < m.man.c.n_phys; ++ip) pipe_ops_.push_back({kPipeVisit, m.layer_owner[ip], visit++, ip, -1});
++        pipe_ops_.push_back({kPipeFinal, 0, 0, 0, -1});
++        INK_CK(cudaSetDevice(m.stage_gpu[cur_stage]));
++        pipe_ready_ = true;
++    }
++
++    void pipe_free() noexcept {
++        if (!pipe_ready_) return;
++        for (int x = 0; x < kPipeCtx; ++x) {
++            PipeCtx& c = pipe_ctx_[x];
++            for (int s = 0; s < m.n_stages; ++s) {
++                cudaSetDevice(m.stage_gpu[s]);
++                PipeCarry& pc = c.c[s];
++                cudaFree(pc.d_cur); cudaFree(pc.d_bank_out); cudaFree(pc.d_pos);
++                for (int i = 0; i < 8; ++i) cudaFree(pc.d_blocks[i]);
++                for (int i = 0; i < 4; ++i) cudaFree(pc.d_bank[i]);
++                for (int i = 0; i < 3; ++i) if (pc.d_tap[i]) cudaFree(pc.d_tap[i]);
++                if (c.evc[s]) cudaEventDestroy(c.evc[s]);
++                if (c.evx[s]) cudaEventDestroy(c.evx[s]);
++                if (x == 0 && pipe_cs_[s]) { cudaStreamDestroy(pipe_cs_[s]); pipe_cs_[s] = nullptr; }
++            }
++            cudaSetDevice(m.stage_gpu[0]);
++            cudaFree(c.d_prelude);
++            for (int i = 0; i < 2; ++i) cudaFree(c.d_prelude_blocks[i]);
++            for (int i = 0; i < 4; ++i) cudaFree(c.taps[i]);
++            if (c.h_bounce) cudaFreeHost(c.h_bounce);
++            c = PipeCtx{};
++        }
++        pipe_ready_ = false;
++    }
++
++    // Make stage s current with context c's carried buffers in the runner's working pointers.
++    void pipe_bind(PipeCtx& c, int s) {
++        bind_stage(s);
++        INK_CK(cudaSetDevice(m.stage_gpu[s]));
++        const PipeCarry& pc = c.c[s];
++        d_cur = pc.d_cur; d_bank_out = pc.d_bank_out; d_pos = pc.d_pos;
++        for (int i = 0; i < 8; ++i) d_blocks[i] = pc.d_blocks[i];
++        for (int i = 0; i < 4; ++i) d_bank[i] = pc.d_bank[i];
++        d_prelude = c.d_prelude;
++        for (int i = 0; i < 2; ++i) d_prelude_blocks[i] = c.d_prelude_blocks[i];
++    }
++
++    // Put the runner's own buffers back (stage 0 current), as the other forward paths expect.
++    void pipe_unbind() {
++        bind_stage(0);
++        INK_CK(cudaSetDevice(m.stage_gpu[0]));
++        const StageExec& se = ls_stages[0];
++        d_cur = se.d_cur; d_bank_out = se.d_bank_out; d_pos = se.d_pos;
++        for (int i = 0; i < 8; ++i) d_blocks[i] = se.d_blocks[i];
++        for (int i = 0; i < 4; ++i) d_bank[i] = se.d_bank[i];
++        d_prelude = pipe_own_prelude_;
++        for (int i = 0; i < 2; ++i) d_prelude_blocks[i] = pipe_own_prelude_blocks_[i];
++    }
++
++    // Move context c's carried state from its stage to stage `to`.
++    void pipe_hop(PipeCtx& c, int to, bool with_bank) {
++        const int from = c.stage;
++        const size_t hb = (size_t)c.M * kInkHidden * sizeof(float);
++        const PipeCarry& src = c.c[from];
++        PipeCarry& dst = c.c[to];
++        struct Mv { const void* s; void* d; size_t n; };
++        std::vector<Mv> mv;
++        mv.push_back({src.d_cur, dst.d_cur, hb});
++        for (int b = 0; b < c.n_blocks; ++b) mv.push_back({c.block_ptrs[b], dst.d_blocks[b], hb});
++        if (with_bank) {
++            for (int b = 0; b < c.n_bank; ++b) mv.push_back({c.bst.p[b], dst.d_bank[b], hb});
++            mv.push_back({c.bst.p[c.n_bank], dst.d_bank_out, hb});
++        }
++        mv.push_back({src.d_pos, dst.d_pos, (size_t)c.M * sizeof(int32_t)});
++        if (to == 0) {
++            for (int t = 0; t < 3; ++t) {
++                if (c.tap_pending[t]) { mv.push_back({src.d_tap[t], c.taps[t], hb}); c.tap_pending[t] = false; }
++            }
++        }
++        // The copies run on per-stage copy streams, so the copy engines work while the compute streams run other
++        // chunks: compute(from) -> copy(from) device-to-host -> copy(to) host-to-device -> compute(to).
++        cudaStream_t s_from = ls_stages[from].st, s_to = ls_stages[to].st;
++        INK_CK(cudaSetDevice(m.stage_gpu[from]));
++        if (m.stage_p2p[from][to]) {
++            INK_CK(cudaEventRecord(c.evc[from], s_from));
++            INK_CK(cudaSetDevice(m.stage_gpu[to]));
++            INK_CK(cudaStreamWaitEvent(s_to, c.evc[from], 0));
++            for (const Mv& x : mv) INK_CK(cudaMemcpyPeerAsync(x.d, m.stage_gpu[to], x.s, m.stage_gpu[from], x.n, s_to));
++        } else {
++            cudaStream_t c_from = pipe_cs_[from], c_to = pipe_cs_[to];
++            INK_CK(cudaEventRecord(c.evc[from], s_from));
++            INK_CK(cudaStreamWaitEvent(c_from, c.evc[from], 0));
++            size_t off = 0;
++            for (const Mv& x : mv) { INK_CK(cudaMemcpyAsync(c.h_bounce + off, x.s, x.n, cudaMemcpyDeviceToHost, c_from)); off += x.n; }
++            INK_CK(cudaEventRecord(c.evx[from], c_from));
++            cudaStreamQuery(c_from);
++            INK_CK(cudaSetDevice(m.stage_gpu[to]));
++            INK_CK(cudaStreamWaitEvent(c_to, c.evx[from], 0));
++            off = 0;
++            for (const Mv& x : mv) { INK_CK(cudaMemcpyAsync(x.d, c.h_bounce + off, x.n, cudaMemcpyHostToDevice, c_to)); off += x.n; }
++            INK_CK(cudaEventRecord(c.evx[to], c_to));
++            cudaStreamQuery(c_to);
++            INK_CK(cudaStreamWaitEvent(s_to, c.evx[to], 0));
++        }
++        for (int b = 0; b < c.n_blocks; ++b) c.block_ptrs[b] = dst.d_blocks[b];
++        if (with_bank) {
++            for (int b = 0; b < c.n_bank; ++b) c.bst.p[b] = dst.d_bank[b];
++            c.bst.p[c.n_bank] = dst.d_bank_out;
++        }
++        c.stage = to;
++    }
++
++    // Enqueue context c's next step (with the hop to its stage first when the stage changes).
++    // Returns 0 when the next step is on the same stage, 1 when it is on the other stage, 2 when the chunk is done.
++    int pipe_op(PipeCtx& c, const int32_t* tok, bool want_taps) {
++        const int n_ops = (int)pipe_ops_.size();
++        const PipeOp& o = pipe_ops_[c.op];
++        const int s = o.stage;
++        if (s != c.stage) pipe_hop(c, s, o.kind == kPipeVisit && o.pass > 0);
++        pipe_bind(c, s);
++        const size_t n_hid = (size_t)c.M * kInkHidden;
++        switch (o.kind) {
++        case kPipeEmbed: {
++            int32_t* slot_buf = h_meta_pin + (meta_ring_idx++ & 63ull) * meta_ring_stride;
++            std::memcpy(slot_buf, tok, (size_t)c.M * 4);
++            int32_t* h_pos = slot_buf + c.M;
++            for (int i = 0; i < c.M; ++i) h_pos[i] = c.p0 + i;
++            INK_CK(cudaMemcpyAsync(d_tok_ids, slot_buf, (size_t)c.M * 4, cudaMemcpyHostToDevice, st));
++            INK_CK(cudaMemcpyAsync(d_pos, h_pos, (size_t)c.M * 4, cudaMemcpyHostToDevice, st));
++            const auto& ei = m.tinfo("model.llm.embed.weight");
++            k_ink_embed_norm<<<c.M, 256, 0, st>>>(
++                m.d_trunk + ei.off, ei.fmt, (const float*)m.trunk_ptr("model.llm.embed_norm.weight"),
++                d_tok_ids, nullptr, nullptr, d_cur, c.M, kInkHidden);
++            break;
++        }
++        case kPipeVisit: {
++            if (want_taps && (o.visit == 5 || o.visit == 23 || o.visit == 41)) {
++                const int t = (o.visit == 5) ? 0 : (o.visit == 23) ? 1 : 2;
++                if (s == 0) {
++                    INK_CK(cudaMemcpyAsync(c.taps[t], d_cur, n_hid * 4, cudaMemcpyDeviceToDevice, st));
++                } else {
++                    INK_CK(cudaMemcpyAsync(c.c[s].d_tap[t], d_cur, n_hid * 4, cudaMemcpyDeviceToDevice, st));
++                    c.tap_pending[t] = true;
++                }
++            }
++            run_visit(o.visit, o.ip, (o.pass > 0) ? &c.bst : nullptr, c.M, 0, c.chunk_slot, c.p0, c.n_blocks, c.block_ptrs);
++            break;
++        }
++        case kPipeSavePrelude:
++            INK_CK(cudaMemcpyAsync(d_prelude, d_cur, n_hid * 4, cudaMemcpyDeviceToDevice, st));
++            c.n_pre_blk = c.n_blocks;
++            for (int b = 0; b < c.n_pre_blk; ++b)
++                INK_CK(cudaMemcpyAsync(d_prelude_blocks[b], c.block_ptrs[b], n_hid * 4, cudaMemcpyDeviceToDevice, st));
++            break;
++        case kPipePassStart:
++            c.n_bank = c.n_blocks - (c.n_pre_blk + 1);
++            for (int b = 0; b < c.n_bank; ++b)
++                INK_CK(cudaMemcpyAsync(d_bank[b], c.block_ptrs[c.n_pre_blk + 1 + b], n_hid * 4, cudaMemcpyDeviceToDevice, st));
++            INK_CK(cudaMemcpyAsync(d_bank_out, d_cur, n_hid * 4, cudaMemcpyDeviceToDevice, st));
++            INK_CK(cudaMemcpyAsync(d_cur, d_prelude, n_hid * 4, cudaMemcpyDeviceToDevice, st));
++            c.n_blocks = c.n_pre_blk;
++            for (int b = 0; b < c.n_pre_blk; ++b) {
++                INK_CK(cudaMemcpyAsync(d_blocks[b], d_prelude_blocks[b], n_hid * 4, cudaMemcpyDeviceToDevice, st));
++                c.block_ptrs[b] = d_blocks[b];
++            }
++            c.bst = DepthStatePtrs{};
++            for (int b = 0; b < c.n_bank; ++b) c.bst.p[b] = d_bank[b];
++            c.bst.p[c.n_bank] = d_bank_out;
++            c.bst.count = c.n_bank + 1;
++            break;
++        case kPipeFinal: {
++            DepthStatePtrs stp{};
++            for (int b = 0; b < c.n_blocks; ++b) stp.p[b] = c.block_ptrs[b];
++            stp.p[c.n_blocks] = d_cur;
++            stp.count = c.n_blocks + 1;
++            k_ink_attn_res_mix<<<c.M, 256, 0, st>>>(stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, c.M, kInkHidden);
++            k_ink_rms_norm<<<c.M, 256, 0, st>>>(d_moe_in, (const float*)m.trunk_ptr("model.llm.norm.weight"), d_h_norm, nullptr, c.M, kInkHidden);
++            if (want_taps) INK_CK(cudaMemcpyAsync(c.taps[3], d_h_norm, n_hid * 4, cudaMemcpyDeviceToDevice, st));
++            break;
++        }
++        }
++        cudaStreamQuery(st);  // submit now: the Windows display driver otherwise holds queued work back
++        ++c.op;
++        if (c.op >= n_ops) return 2;
++        return (pipe_ops_[c.op].stage == s) ? 0 : 1;
++    }
++
++    // Prefill tok[0..total) at positions p0.. of `slot` in chunks of max_batch with two chunks in flight (no images).
++    // After each chunk, on_chunk(taps, p0, M) runs with stage 0 current (DSpark ingests the taps there). On return
++    // the last chunk's output norm is in d_h_norm rows 0..M-1 on stage 0, as after forward_seq; returns that M.
++    template <typename OnChunk>
++    int forward_seq_pipelined(const int32_t* tok, int p0, int total, int slot, bool want_taps, OnChunk&& on_chunk) {
++        pipe_init();
++        has_img_step = false;
++        const int n_chunks = (total + max_batch - 1) / max_batch;
++        // Enqueue order: a small timing model (a visit costs 1, the other steps 0.1, a hop between the GPUs 0.25)
++        // picks at each point the step that could start earliest, older chunk first on ties. Each GPU runs its
++        // stream in order, so this keeps a step whose input is not ready yet from holding up the steps behind it.
++        // A chunk may take a step only after the chunk ahead of it has taken that step: on each stage stream a
++        // chunk's visit then follows the previous chunk's same visit, which is what makes it see that chunk's KV,
++        // ShortConv and SWA state. At most kPipeCtx chunks are in flight.
++        const int n_ops = (int)pipe_ops_.size();
++        std::vector<int> plan;
++        plan.reserve((size_t)n_chunks * n_ops);
++        {
++            std::vector<int> op(n_chunks, 0);
++            std::vector<double> ready(n_chunks, 0.0);
++            double gpu_free[2] = {0.0, 0.0};
++            int first = 0, end = std::min(n_chunks, kPipeCtx);  // chunks in flight: [first, end)
++            while (first < n_chunks) {
++                int pick = -1;
++                double best = 0.0;
++                for (int k = first; k < end; ++k) {
++                    if (op[k] >= n_ops) continue;
++                    if (k > first && op[k - 1] <= op[k]) continue;
++                    const PipeOp& o = pipe_ops_[op[k]];
++                    const double st0 = std::max(gpu_free[o.stage], ready[k]);
++                    if (pick < 0 || st0 < best) { pick = k; best = st0; }
++                }
++                const PipeOp& o = pipe_ops_[op[pick]];
++                const double dur = (o.kind == kPipeVisit) ? 1.0 : 0.1;
++                gpu_free[o.stage] = best + dur;
++                ready[pick] = best + dur;
++                plan.push_back(pick);
++                if (++op[pick] < n_ops) {
++                    if (pipe_ops_[op[pick]].stage != o.stage) ready[pick] += 0.25;
++                } else {
++                    while (first < n_chunks && op[first] >= n_ops) ++first;
++                    if (end < n_chunks) ++end;
++                }
++            }
++        }
++        int next = 0, last_M = 0;
++        std::vector<int> ctx_of(n_chunks, -1);
++        int free_ctx[kPipeCtx], n_free = 0;
++        for (int x = kPipeCtx - 1; x >= 0; --x) free_ctx[n_free++] = x;
++        auto start = [&]() {
++            const int x = free_ctx[--n_free];
++            PipeCtx& c = pipe_ctx_[x];
++            const int off = next * max_batch;
++            ctx_of[next] = x;
++            c.chunk = next++;
++            c.M = std::min(max_batch, total - off);
++            c.p0 = p0 + off;
++            c.chunk_slot = slot;
++            c.op = 0; c.stage = 0;
++            c.n_blocks = c.n_pre_blk = c.n_bank = 0;
++            for (bool& tp : c.tap_pending) tp = false;
++            c.bst = DepthStatePtrs{};
++        };
++        while (next < std::min(n_chunks, kPipeCtx)) start();
++        for (int k : plan) {
++            PipeCtx& c = pipe_ctx_[ctx_of[k]];
++            if (pipe_op(c, tok + c.chunk * max_batch, want_taps) == 2) {
++                on_chunk(c.taps, c.p0, c.M);
++                if (c.chunk == n_chunks - 1) last_M = c.M;
++                free_ctx[n_free++] = ctx_of[k];
++                if (next < n_chunks) start();
++            }
++        }
++        pipe_unbind();
++        return last_M;
++    }
++
+     // Speculative Tree-32 / Block-8 verify (100% CUDA-Graph capturable with safe eager fallback!)
+     void forward_tree_verify(const InkTreeSpec& tree, int p0, int slot0, bool want_taps) {
+         if (m.ls_active && cur_stage != 0) bind_stage(0);
+@@ -3563,6 +3911,7 @@ struct InkCudaRunner {
+ 
+     void free_all() {
+         if (m.ls_active && cur_stage != 0) bind_stage(0);
++        pipe_free();
+         for (auto& e : graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
+         graph_cache.clear();
+         if (m.ls_active) {
+diff --git a/engine/src/inkling2/ink_backend.h b/engine/src/inkling2/ink_backend.h
+index e8b05e7..a304f88 100644
+--- a/engine/src/inkling2/ink_backend.h
++++ b/engine/src/inkling2/ink_backend.h
+@@ -82,6 +82,19 @@ public:
+     // Returns true when the on-device DSpark drafter is initialized and ready to serve drafts (#6633).
+     virtual bool dspark_ready() const { return false; }
+ 
++    // Saving a slot's cache to disk: one record per position (every global-attention visit's K/V at that position)
++    // and the slot state that is not per position (sliding-window rings over the last positions, ShortConv). An
++    // empty layout means the backend cannot do it; the layout string changes whenever the record format would.
++    virtual std::string kv_layout() const { return {}; }
++    virtual size_t kv_record_bytes() const { return 0; }
++    virtual bool kv_get_records(int /*slot*/, int /*a*/, int /*b*/, uint8_t* /*out*/) { return false; }
++    virtual bool kv_put_records(int /*slot*/, int /*a*/, int /*b*/, const uint8_t* /*in*/) { return false; }
++    virtual bool kv_get_state(int /*slot*/, int /*len*/, std::vector<uint8_t>& /*out*/) { return false; }
++    virtual bool kv_put_state(int /*slot*/, int /*len*/, const std::vector<uint8_t>& /*in*/) { return false; }
++
++    // Prompt tokens to feed per prefill step (a backend that pipelines chunks wants several at once).
++    virtual int prefill_step_tokens(int chunk) const { return chunk; }
++
+     // Batched 48-visit forward across 1..64 active slots!
+     // logits_out: [batch.count_logits(), vocab_unpadded] FP32 (already softcapped by 30*tanh(z/30) and sliced to 200058).
+     virtual bool forward_batch(
+diff --git a/engine/src/inkling2/ink_main.cpp b/engine/src/inkling2/ink_main.cpp
+index e9ab31b..0b4cc5d 100644
+--- a/engine/src/inkling2/ink_main.cpp
++++ b/engine/src/inkling2/ink_main.cpp
+@@ -420,6 +420,8 @@ int main(int argc, char** argv) {
+             else { cfg.bopts.kv_dtype_auto = true; }
+         } else if (a == "--kv-offload") {
+             cfg.bopts.kv_offload = next();
++        } else if (a == "--kv-save") {
++            cfg.kv_save_dir = next();
+         } else if (a == "--draft") {
+             cfg.draft_mode = next();
+             cfg.bopts.enable_dspark = (cfg.draft_mode != "off");
+@@ -488,7 +490,7 @@ int main(int argc, char** argv) {
+                    "  --selfcheck [--native PATH] [--verify-hash] [--cpu] [--gpus 1|2] [--kv fp16|fp8|k8v8|k8v4]\n"
+                    "  --bench --native PATH [--parallel 1..64] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--ep-split F] [--vram-experts-gb F] [--ram-experts-gb F] [--ssd-experts] [--vram-reserve-mib N] [--cpu-threads N] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--prompt-len N] [--gen N]\n"
+                    "  --kld-eval REF.bin --native PATH\n"
+-                   "  --serve --native PATH [--vision VISION] [--dspark PATH] [--max-context N] [--parallel 1..64] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--draft auto|dspark|off]\n",
++                   "  --serve --native PATH [--vision VISION] [--dspark PATH] [--max-context N] [--parallel 1..64] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--draft auto|dspark|off] [--kv-save DIR]\n",
+                    INKLING_VERSION);
+             return 0;
+         } else {
+diff --git a/engine/src/inkling2/ink_serve.h b/engine/src/inkling2/ink_serve.h
+index 6cbb1e8..39813d2 100644
+--- a/engine/src/inkling2/ink_serve.h
++++ b/engine/src/inkling2/ink_serve.h
+@@ -13,7 +13,10 @@
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstring>
+ #include <deque>
++#include <filesystem>
++#include <fstream>
+ #include <iostream>
+ #include <memory>
+ #include <mutex>
+@@ -382,6 +385,11 @@ public:
+         return true;
+     }
+ 
++    bool has_pending() {
++        std::lock_guard<std::mutex> lk(m_);
++        return !q_.empty();
++    }
++
+     bool is_eof() {
+         std::lock_guard<std::mutex> lk(m_);
+         return eof_ && q_.empty();
+@@ -416,6 +424,10 @@ struct ActiveReq {
+     std::vector<int32_t> gen_ids;
+     std::vector<int32_t> cached_prefix;       // tokens currently resident in slot KV
+     std::vector<int32_t> prompt_ckpt_prefix;  // prompt-end checkpoint prefix saved before generation (#6627)
++    // Images of a prompt: the position where each image's tokens start and a hash of its file. The image tokens
++    // are all the same id, so these tell images apart: for the prompt in the slot's cache, for the prompt-end
++    // checkpoint and for the request being admitted.
++    std::vector<std::pair<int, uint64_t>> cached_img_spans, ckpt_img_spans, req_img_spans;
+     int reused_tokens = 0;                    // prefix tokens reused for this request
+     bool ckpt_pending = false;                // true while prefilling up to prompt_len - 1 to save checkpoint
+     double t_start = 0.0;
+@@ -428,11 +440,173 @@ struct ActiveReq {
+     bool slot_read = false;
+ };
+ 
++// FNV-1a 64 of a file's bytes (0 if it cannot be read).
++inline uint64_t file_hash64(const std::string& path) {
++    FILE* f = std::fopen(path.c_str(), "rb");
++    if (!f) return 0;
++    uint64_t h = 1469598103934665603ULL;
++    unsigned char buf[65536];
++    size_t n;
++    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
++        for (size_t i = 0; i < n; ++i) { h ^= buf[i]; h *= 1099511628211ULL; }
++    }
++    std::fclose(f);
++    return h;
++}
++
++// True when every image that starts before `len` in `cached` is the same image at the same position in `req`.
++inline bool image_spans_match(const std::vector<std::pair<int, uint64_t>>& cached,
++                              const std::vector<std::pair<int, uint64_t>>& req, int len) {
++    for (size_t i = 0; i < cached.size() && cached[i].first < len; ++i) {
++        if (i >= req.size() || cached[i] != req[i]) return false;
++    }
++    return true;
++}
++
++
++// ---- Slot 0's conversation cache on disk (--kv-save DIR) ----
++// kv.bin holds one fixed-size record per position (the backend's global-attention K/V), so a conversation that
++// continues only appends to it and one that changes is truncated where it differs. state.bin holds what the
++// records belong to (model file, cache layout), the tokens and picture hashes, and the slot state that is not per
++// position. state.bin is replaced in one rename after kv.bin is written, and removed before records it covers are
++// overwritten, so a stopped or killed engine never leaves a state.bin that does not match kv.bin.
++struct KvDisk {
++    std::filesystem::path dir, kv_path, st_path;
++    std::string ident;
++    size_t rec = 0;
++    bool on = false, dirty = false;
++    std::vector<int32_t> saved;                         // tokens whose records are in kv.bin and match state.bin
++    std::vector<std::pair<int, uint64_t>> saved_spans;
++    static constexpr char kMagic[8] = {'I', 'N', 'K', 'K', 'V', '0', '0', '1'};
++    static constexpr int kChunk = 4096;                 // positions per read/write
++
++    bool init(const std::string& d, const std::string& model_path, InkBackend& be) {
++        const std::string layout = be.kv_layout();
++        if (d.empty() || layout.empty()) return false;
++        std::error_code ec;
++        dir = d;
++        std::filesystem::create_directories(dir, ec);
++        kv_path = dir / "kv.bin";
++        st_path = dir / "state.bin";
++        rec = be.kv_record_bytes();
++        const auto sz = std::filesystem::file_size(model_path, ec);
++        const auto mt = std::filesystem::last_write_time(model_path, ec).time_since_epoch().count();
++        ident = model_path + "|" + std::to_string(sz) + "|" + std::to_string((long long)mt) + "|" + layout + "|rec=" + std::to_string(rec);
++        on = true;
++        return true;
++    }
++
++    template <typename T> static void put(std::string& s, const T& v) { s.append(reinterpret_cast<const char*>(&v), sizeof(T)); }
++    template <typename T> static bool get(std::ifstream& f, T& v) { return (bool)f.read(reinterpret_cast<char*>(&v), sizeof(T)); }
++
++    // Read the saved conversation into slot 0. Returns the number of tokens restored (0 when there is none to use).
++    int load(InkBackend& be, std::vector<int32_t>& tokens, std::vector<std::pair<int, uint64_t>>& spans, int max_len) {
++        std::ifstream f(st_path, std::ios::binary);
++        if (!f) return 0;
++        char mg[8] = {};
++        uint32_t il = 0;
++        if (!f.read(mg, 8) || std::memcmp(mg, kMagic, 8) != 0 || !get(f, il) || il > 65536) return 0;
++        std::string id(il, '\0');
++        if (!f.read(id.data(), il)) return 0;
++        if (id != ident) {
++            std::fprintf(stderr, "[kv-save] the saved conversation is from another model or cache setup; starting empty\n");
++            return 0;
++        }
++        int32_t len = 0, n_sp = 0;
++        if (!get(f, len) || !get(f, n_sp) || len <= 0 || len >= max_len || n_sp < 0) return 0;
++        spans.resize(n_sp);
++        for (auto& sp : spans) { int32_t a = 0; uint64_t h = 0; if (!get(f, a) || !get(f, h)) return 0; sp = {a, h}; }
++        tokens.resize(len);
++        if (!f.read(reinterpret_cast<char*>(tokens.data()), (std::streamsize)len * 4)) return 0;
++        uint64_t sb = 0;
++        if (!get(f, sb)) return 0;
++        std::vector<uint8_t> state(sb);
++        if (!f.read(reinterpret_cast<char*>(state.data()), (std::streamsize)sb)) return 0;
++        std::error_code ec;
++        if (std::filesystem::file_size(kv_path, ec) < (uintmax_t)len * rec) return 0;
++        std::ifstream k(kv_path, std::ios::binary);
++        std::vector<uint8_t> buf;
++        for (int a = 0; a < len; a += kChunk) {
++            const int b = std::min(len, a + kChunk);
++            buf.resize((size_t)(b - a) * rec);
++            if (!k.read(reinterpret_cast<char*>(buf.data()), (std::streamsize)buf.size())) return 0;
++            if (!be.kv_put_records(0, a, b, buf.data())) return 0;
++        }
++        if (!be.kv_put_state(0, len, state)) return 0;
++        saved = tokens;
++        saved_spans = spans;
++        return len;
++    }
++
++    // Write slot 0's cache (tokens [0, toks.size())) to disk, appending what is new since the last save.
++    void save(InkBackend& be, const std::vector<int32_t>& toks, const std::vector<std::pair<int, uint64_t>>& all_spans) {
++        dirty = false;
++        const int len = (int)toks.size();
++        std::vector<std::pair<int, uint64_t>> spans;
++        for (const auto& sp : all_spans) if (sp.first < len) spans.push_back(sp);
++        // positions [0, keep) of kv.bin already hold these tokens' records
++        int keep = 0;
++        const int sl = (int)saved.size();
++        while (keep < std::min(sl, len) && saved[keep] == toks[keep]) ++keep;
++        for (const auto* a : {&spans, &saved_spans}) {
++            const auto* b = (a == &spans) ? &saved_spans : &spans;
++            for (const auto& sp : *a) {
++                if (sp.first < keep && std::find(b->begin(), b->end(), sp) == b->end()) keep = std::min(keep, sp.first);
++            }
++        }
++        if (keep == len && sl == len && spans == saved_spans) return;
++        std::error_code ec;
++        if (keep < sl || len == 0) std::filesystem::remove(st_path, ec);
++        saved.clear();
++        saved_spans.clear();
++        if (!std::filesystem::exists(kv_path, ec)) std::ofstream(kv_path, std::ios::binary).close();
++        std::filesystem::resize_file(kv_path, (uintmax_t)keep * rec, ec);
++        if (ec) { std::fprintf(stderr, "[kv-save] cannot write %s: %s\n", kv_path.string().c_str(), ec.message().c_str()); return; }
++        if (len == 0) return;
++        {
++            std::fstream k(kv_path, std::ios::binary | std::ios::in | std::ios::out);
++            k.seekp((std::streamoff)keep * (std::streamoff)rec);
++            std::vector<uint8_t> buf;
++            for (int a = keep; a < len; a += kChunk) {
++                const int b = std::min(len, a + kChunk);
++                buf.resize((size_t)(b - a) * rec);
++                if (!be.kv_get_records(0, a, b, buf.data())) { std::fprintf(stderr, "[kv-save] reading the cache failed\n"); return; }
++                k.write(reinterpret_cast<const char*>(buf.data()), (std::streamsize)buf.size());
++            }
++            k.flush();
++            if (!k) { std::fprintf(stderr, "[kv-save] cannot write %s\n", kv_path.string().c_str()); return; }
++        }
++        std::vector<uint8_t> state;
++        if (!be.kv_get_state(0, len, state)) { std::fprintf(stderr, "[kv-save] reading the slot state failed\n"); return; }
++        std::string h(kMagic, 8);
++        put(h, (uint32_t)ident.size());
++        h += ident;
++        put(h, (int32_t)len);
++        put(h, (int32_t)spans.size());
++        for (const auto& sp : spans) { put(h, (int32_t)sp.first); put(h, sp.second); }
++        h.append(reinterpret_cast<const char*>(toks.data()), (size_t)len * 4);
++        put(h, (uint64_t)state.size());
++        const auto tmp = dir / "state.tmp";
++        {
++            std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
++            o.write(h.data(), (std::streamsize)h.size());
++            o.write(reinterpret_cast<const char*>(state.data()), (std::streamsize)state.size());
++            o.flush();
++            if (!o) { std::fprintf(stderr, "[kv-save] cannot write %s\n", tmp.string().c_str()); return; }
++        }
++        std::filesystem::rename(tmp, st_path, ec);
++        if (ec) { std::fprintf(stderr, "[kv-save] cannot replace %s: %s\n", st_path.string().c_str(), ec.message().c_str()); return; }
++        saved = toks;
++        saved_spans = spans;
++    }
++};
++
+ struct ServeConfig {
+     std::string model_path;
+     std::string vision_path;
+     BackendOpts bopts;
+     std::string draft_mode = "auto";  // auto | dspark | off
++    std::string kv_save_dir;          // --kv-save DIR: keep slot 0's conversation cache on disk
+     bool force_cpu = false;
+     bool anti_loop = true;
+     std::string version = "0.1.66";
+@@ -485,6 +659,16 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+     proto("READY %d stop hold holdb", eff_max_ctx);
+ 
+     std::vector<ActiveReq> reqs(P);
++
++    KvDisk kvd;
++    if (kvd.init(cfg.kv_save_dir, cfg.model_path, backend)) {
++        const double t0 = now_s();
++        const int n = kvd.load(backend, reqs[0].cached_prefix, reqs[0].cached_img_spans, eff_max_ctx);
++        if (n > 0) std::fprintf(stderr, "[kv-save] restored the saved conversation: %d tokens in %.1f s\n", n, now_s() - t0);
++        else { reqs[0].cached_prefix.clear(); reqs[0].cached_img_spans.clear(); }
++    } else if (!cfg.kv_save_dir.empty()) {
++        std::fprintf(stderr, "[kv-save] not available with this backend setup (DSpark drafting on, or no GPU backend)\n");
++    }
+     std::unordered_map<std::string, int> req_id_to_slot;
+     ServeInput in;
+     in.start();
+@@ -518,6 +702,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+             }
+         }
+         rq.active = false;
++        if (kvd.on && rq.slot == 0) kvd.dirty = true;
+     };
+ 
+     auto prepare_req = [&](const ParsedGen& pg, ActiveReq& rq, std::string& err) -> bool {
+@@ -542,13 +727,14 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+         rq.img_embeds.clear();
+         rq.prompt_img_idx.clear();
+ 
++        std::vector<ImageRec> recs;
++        rq.req_img_spans.clear();
+         if (!pg.images.empty()) {
+             if (!images_ok) {
+                 err = "image: engine started without --vision Inkling-2-Mini-Vision.strata";
+                 rq.active = false;
+                 return false;
+             }
+-            std::vector<ImageRec> recs;
+             for (const auto& f : pg.images) {
+                 ImageRec rc;
+                 if (!prepare_picture(f, vprobe.c, rc, err)) { rq.active = false; return false; }
+@@ -558,16 +744,15 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+                 rq.active = false;
+                 return false;
+             }
+-            // Encode images (try GPU backend first, fallback to CPU ViT)
+-            for (size_t k = 0; k < recs.size(); ++k) {
+-                std::vector<float> emb;
+-                std::string verr;
+-                if (!backend.encode_image(recs[k], emb, verr)) {
+-                    if (!cpu_vit.loaded && !cpu_vit.load(cfg.vision_path, err)) { rq.active = false; return false; }
+-                    if (!cpu_vit.encode(recs[k], emb, err)) { rq.active = false; return false; }
++            // Where each image starts in the prompt (its first embedding row), with a hash of its file.
++            int32_t row = 0;
++            size_t k = 0;
++            for (size_t i = 0; i < rq.prompt_img_idx.size() && k < recs.size(); ++i) {
++                if (rq.prompt_img_idx[i] == row) {
++                    rq.req_img_spans.emplace_back(static_cast<int>(i), file_hash64(pg.images[k]));
++                    row += recs[k].num_lm_tokens();
++                    ++k;
+                 }
+-                rq.img_embeds.insert(rq.img_embeds.end(), emb.begin(), emb.end());
+-                proto("IMG %zu %d %d %d", k, recs[k].grid_h, recs[k].grid_w, recs[k].num_lm_tokens());
+             }
+         } else {
+             rq.prompt_ids = pg.ids;
+@@ -583,22 +768,23 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+         // Prefix reuse check (#6627): prefer full cached_prefix match, else restore prompt-end checkpoint!
+         // Because prompt_ckpt_prefix is saved at prompt_len - 1 before generation, BOTH multi-turn follow-ups
+         // (even if hidden thinking or stop tokens differed) AND exact repeats reuse the full prior prompt!
++        // Images take part: the same image tokens only match when the images there are the same files.
+         int reuse = 0;
+         bool used_ckpt = false;
+-        if (pg.images.empty()) {
++        {
+             int full_match = 0;
+             if (!rq.cached_prefix.empty() && static_cast<int>(rq.cached_prefix.size()) < rq.prompt_len) {
+                 const int clen = static_cast<int>(rq.cached_prefix.size());
+                 int m = 0;
+                 while (m < clen && rq.cached_prefix[m] == rq.prompt_ids[m]) ++m;
+-                if (m == clen) full_match = clen;
++                if (m == clen && image_spans_match(rq.cached_img_spans, rq.req_img_spans, clen)) full_match = clen;
+             }
+             int ckpt_match = 0;
+             if (!rq.prompt_ckpt_prefix.empty() && static_cast<int>(rq.prompt_ckpt_prefix.size()) < rq.prompt_len) {
+                 const int plen = static_cast<int>(rq.prompt_ckpt_prefix.size());
+                 int m = 0;
+                 while (m < plen && rq.prompt_ckpt_prefix[m] == rq.prompt_ids[m]) ++m;
+-                if (m == plen) ckpt_match = plen;
++                if (m == plen && image_spans_match(rq.ckpt_img_spans, rq.req_img_spans, plen)) ckpt_match = plen;
+             }
+             if (full_match > 0 && full_match >= ckpt_match) {
+                 reuse = full_match;
+@@ -609,6 +795,27 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+             }
+         }
+         (void)used_ckpt;
++        rq.cached_img_spans = rq.req_img_spans;
++
++        // Encode only the images that start at or after the reused prefix (try the GPU backend first, then the CPU
++        // ViT); the rows of images inside the reused prefix are never read, so they stay zero.
++        for (size_t k = 0; k < recs.size(); ++k) {
++            const size_t n = static_cast<size_t>(recs[k].num_lm_tokens()) * static_cast<size_t>(vprobe.c.out_hidden);
++            if (rq.req_img_spans[k].first < reuse) {
++                rq.img_embeds.resize(rq.img_embeds.size() + n, 0.0f);
++                proto("IMG %zu %d %d %d", k, recs[k].grid_h, recs[k].grid_w, recs[k].num_lm_tokens());
++                continue;
++            }
++            std::vector<float> emb;
++            std::string verr;
++            if (!backend.encode_image(recs[k], emb, verr)) {
++                if (!verr.empty()) std::fprintf(stderr, "[vision] GPU encode failed (%s); reading the picture on the CPU\n", verr.c_str());
++                if (!cpu_vit.loaded && !cpu_vit.load(cfg.vision_path, err)) { rq.active = false; return false; }
++                if (!cpu_vit.encode(recs[k], emb, err)) { rq.active = false; return false; }
++            }
++            rq.img_embeds.insert(rq.img_embeds.end(), emb.begin(), emb.end());
++            proto("IMG %zu %d %d %d", k, recs[k].grid_h, recs[k].grid_w, recs[k].num_lm_tokens());
++        }
+         if (reuse == 0) {
+             backend.reset_slot(rq.slot);
+             rq.cached_prefix.clear();
+@@ -617,7 +824,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+             proto("RESUME %d", reuse);
+         }
+         rq.reused_tokens = reuse;
+-        rq.ckpt_pending = (pg.images.empty() && rq.prompt_len >= 16 && reuse < rq.prompt_len - 1);
++        rq.ckpt_pending = (rq.prompt_len >= 16 && reuse < rq.prompt_len - 1);
+         rq.prefill_pos = reuse;
+         rq.cur_pos = reuse;
+         rq.hist = rq.prompt_ids;
+@@ -731,6 +938,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+ 
+         std::string line;
+         if (!any_active) {
++            if (kvd.dirty && !in.has_pending()) kvd.save(backend, reqs[0].cached_prefix, reqs[0].cached_img_spans);
+             if (quit_requested) break;
+             if (!in.wait_next(line)) break;
+             handle_line(line);
+@@ -886,7 +1094,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+         batch.capture_taps = use_dspark;
+         merged_img_embeds.clear();
+         logit_slots.clear();
+-        int token_budget = std::max(chunk_sz, n_active);
++        int token_budget = std::max(backend.prefill_step_tokens(chunk_sz), n_active);
+         std::vector<int> prefill_fed(P, 0);
+         double t_step0 = now_s();
+ 
+@@ -955,6 +1163,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+                     rq.ckpt_pending = false;
+                     if (backend.save_prompt_checkpoint(rq.slot, rq.prefill_pos)) {
+                         rq.prompt_ckpt_prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + rq.prefill_pos);
++                        rq.ckpt_img_spans = rq.req_img_spans;
+                     }
+                 }
+                 if (rq.is_solo || !rq.admitted) {
+diff --git a/engine/src/inkling2/ink_vision.h b/engine/src/inkling2/ink_vision.h
+index d60c8fd..bb8ce84 100644
+--- a/engine/src/inkling2/ink_vision.h
++++ b/engine/src/inkling2/ink_vision.h
+@@ -696,6 +696,9 @@ public:
+         return true;
+     }
+ 
++    // The loaded FP32 weights by tensor name (GPU encoders upload them).
++    const std::unordered_map<std::string, std::vector<float>>& weights() const noexcept { return weights_; }
++
+ private:
+     std::unordered_map<std::string, std::vector<float>> weights_;
+ 
+diff --git a/engine/src/inkling2/cuda/ink_vision_cuda.cuh b/engine/src/inkling2/cuda/ink_vision_cuda.cuh
+new file mode 100644
+index 0000000..29ec7eb
+--- /dev/null
++++ b/engine/src/inkling2/cuda/ink_vision_cuda.cuh
+@@ -0,0 +1,343 @@
++// engine/src/inkling2/cuda/ink_vision_cuda.cuh - Inkling2 Vision ViT encoder on an NVIDIA GPU.
++// Computes the same model as CpuVisionEncoder::encode (ink_vision.h) in FP32: host-side patchify, position
++// interpolation and 2D RoPE tables as on the CPU, then every matrix product through cuBLAS SGEMM (no TF32) and
++// attention per head and per block of query rows (scores = Q.K^T, row softmax, P.V).
++// MIT License - Copyright (c) 2026 Strata contributors
++#pragma once
++
++#include <cublas_v2.h>
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <cmath>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include "ink_vision.h"
++
++namespace ink2 {
++namespace vitcuda {
++
++__device__ __forceinline__ float warp_sum(float v) {
++    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++    return v;
++}
++
++__device__ __forceinline__ float warp_max(float v) {
++    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
++    return v;
++}
++
++// Block of 256 threads: sum or max over the block, result returned to every thread.
++template <bool kMax>
++__device__ __forceinline__ float block_reduce(float v, float* s_warp) {
++    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
++    v = kMax ? warp_max(v) : warp_sum(v);
++    if (lane == 0) s_warp[warp] = v;
++    __syncthreads();
++    float t = kMax ? -INFINITY : 0.0f;
++    for (int i = 0; i < 8; ++i) t = kMax ? fmaxf(t, s_warp[i]) : t + s_warp[i];
++    __syncthreads();
++    return t;
++}
++
++// out[r, :] = LayerNorm(x[r, :]) * w + b   (one block of 256 threads per row; x and out may alias)
++__global__ void __launch_bounds__(256) k_layernorm(const float* x, const float* w, const float* b, float* out,
++                                                   int C, float eps) {
++    __shared__ float s_warp[8];
++    const float* xr = x + static_cast<size_t>(blockIdx.x) * C;
++    float* yr = out + static_cast<size_t>(blockIdx.x) * C;
++    float s = 0.0f;
++    for (int c = threadIdx.x; c < C; c += 256) s += xr[c];
++    const float mean = block_reduce<false>(s, s_warp) / static_cast<float>(C);
++    float v = 0.0f;
++    for (int c = threadIdx.x; c < C; c += 256) { const float d = xr[c] - mean; v = fmaf(d, d, v); }
++    const float inv = 1.0f / sqrtf(block_reduce<false>(v, s_warp) / static_cast<float>(C) + eps);
++    for (int c = threadIdx.x; c < C; c += 256) yr[c] = (xr[c] - mean) * inv * w[c] + (b ? b[c] : 0.0f);
++}
++
++__global__ void k_add_bias_rows(float* y, const float* b, int M, int N) {
++    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
++    if (i < static_cast<size_t>(M) * N) y[i] += b[i % N];
++}
++
++__global__ void k_add(float* y, const float* a, size_t n) {
++    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
++    if (i < n) y[i] += a[i];
++}
++
++// x[r, c] += ls[c] * delta[r, c]
++__global__ void k_layerscale_res(float* x, const float* delta, const float* ls, int M, int C) {
++    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
++    if (i < static_cast<size_t>(M) * C) x[i] += ls[i % C] * delta[i];
++}
++
++__global__ void k_gelu_exact(float* x, size_t n) {
++    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
++    if (i < n) { const float v = x[i]; x[i] = 0.5f * v * (1.0f + erff(v * 0.70710678118654752f)); }
++}
++
++// Pairwise axial 2D RoPE on Q and K, layout [S, H, hd]; grid (H, S), block hd/2.
++__global__ void k_rope_2d(float* Q, float* K, const float* rc, const float* rs, int H, int hd) {
++    const int h = blockIdx.x, t = blockIdx.y, j = threadIdx.x * 2;
++    const float c0 = rc[static_cast<size_t>(t) * hd + j], c1 = rc[static_cast<size_t>(t) * hd + j + 1];
++    const float s0 = rs[static_cast<size_t>(t) * hd + j], s1 = rs[static_cast<size_t>(t) * hd + j + 1];
++    float* q = Q + (static_cast<size_t>(t) * H + h) * hd;
++    float* k = K + (static_cast<size_t>(t) * H + h) * hd;
++    const float q0 = q[j], q1 = q[j + 1];
++    q[j] = q0 * c0 - q1 * s0;
++    q[j + 1] = q1 * c1 + q0 * s1;
++    const float k0 = k[j], k1 = k[j + 1];
++    k[j] = k0 * c0 - k1 * s0;
++    k[j + 1] = k1 * c1 + k0 * s1;
++}
++
++// In-place softmax of each row of P [R, S] (one block of 256 threads per row).
++__global__ void __launch_bounds__(256) k_softmax_rows(float* P, int S) {
++    __shared__ float s_warp[8];
++    float* r = P + static_cast<size_t>(blockIdx.x) * S;
++    float m = -INFINITY;
++    for (int i = threadIdx.x; i < S; i += 256) m = fmaxf(m, r[i]);
++    m = block_reduce<true>(m, s_warp);
++    float s = 0.0f;
++    for (int i = threadIdx.x; i < S; i += 256) { const float e = expf(r[i] - m); r[i] = e; s += e; }
++    const float inv = 1.0f / block_reduce<false>(s, s_warp);
++    for (int i = threadIdx.x; i < S; i += 256) r[i] *= inv;
++}
++
++class CudaVisionEncoder {
++public:
++    bool loaded = false;
++
++    ~CudaVisionEncoder() { release(); }
++
++    // Load the Vision shard's weights (through CpuVisionEncoder's loader, FP32) onto `device`.
++    bool load(const std::string& path, int device, std::string& err) {
++        release();
++        device_ = device;
++        DeviceScope ds(device_);
++        CpuVisionEncoder host;
++        if (!host.load(path, err)) return false;
++        info_ = host.info;
++        for (const auto& kv : host.weights()) {
++            if (kv.first == "model.visual.backbone.embeddings.class_embedding") cls_ = kv.second;
++            else if (kv.first == "model.visual.backbone.embeddings.cls_position_embedding") cls_pos_ = kv.second;
++            else if (kv.first == "model.visual.backbone.embeddings.position_embedding") pos_emb_ = kv.second;
++            else {
++                float* d = nullptr;
++                if (!ok(cudaMalloc(&d, kv.second.size() * sizeof(float)), "vision weight alloc", err)) return false;
++                w_[kv.first] = d;
++                if (!ok(cudaMemcpy(d, kv.second.data(), kv.second.size() * sizeof(float), cudaMemcpyHostToDevice),
++                        "vision weight upload", err)) return false;
++            }
++        }
++        if (cls_.empty() || cls_pos_.empty() || pos_emb_.empty()) { err = "vision shard: embeddings missing"; return false; }
++        if (!ok(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "vision stream", err)) return false;
++        if (cublasCreate(&blas_) != CUBLAS_STATUS_SUCCESS) { err = "vision cublasCreate failed"; return false; }
++        if (cublasSetStream(blas_, stream_) != CUBLAS_STATUS_SUCCESS) { err = "vision cublasSetStream failed"; return false; }
++        loaded = true;
++        return true;
++    }
++
++    // One prepared ImageRec -> [grid_h * grid_w, out_hidden] FP32 embeddings, as CpuVisionEncoder::encode.
++    bool encode(const ImageRec& img, std::vector<float>& out, std::string& err) {
++        if (!loaded) { err = "GPU vision encoder not loaded"; return false; }
++        DeviceScope ds(device_);
++        const VitCfg& c = info_.c;
++        const int merge = c.merge, patch = c.patch, cell = patch * merge;
++        const int n_tok = img.num_lm_tokens();
++        const int ph = img.grid_h * merge, pw = img.grid_w * merge;
++        const int n_patches = ph * pw, S = n_patches + 1;
++        const int D = c.hidden, H = c.heads, hd = c.head_dim;
++        const int patch_in = 3 * patch * patch;
++
++        // Host side, as on the CPU: patchify, interpolated position embedding (+ CLS), RoPE tables.
++        std::vector<float> patch_buf(static_cast<size_t>(n_patches) * patch_in);
++        std::vector<int> pos_h(S, 0), pos_w(S, 0);
++        int pi = 0;
++        for (int gr = 0; gr < img.grid_h; ++gr) {
++            for (int gc = 0; gc < img.grid_w; ++gc) {
++                const float* cell_px = img.pixel_values.data() + (static_cast<size_t>(gr) * img.grid_w + gc) * cell * cell * 3;
++                for (int mr = 0; mr < merge; ++mr) {
++                    for (int mc = 0; mc < merge; ++mc) {
++                        float* dst = patch_buf.data() + static_cast<size_t>(pi) * patch_in;
++                        int idx = 0;
++                        for (int py = 0; py < patch; ++py) {
++                            for (int px = 0; px < patch; ++px) {
++                                const float* rgb = cell_px + (static_cast<size_t>(mr * patch + py) * cell + mc * patch + px) * 3;
++                                dst[idx++] = rgb[0]; dst[idx++] = rgb[1]; dst[idx++] = rgb[2];
++                            }
++                        }
++                        pos_h[pi + 1] = gr * merge + mr + 1;
++                        pos_w[pi + 1] = gc * merge + mc + 1;
++                        ++pi;
++                    }
++                }
++            }
++        }
++        std::vector<float> pos_add(static_cast<size_t>(S) * D, 0.0f);
++        for (int d = 0; d < D; ++d) pos_add[d] = cls_[d] + cls_pos_[d];
++        const int G = c.posemb_grid;
++        for (int p = 0; p < n_patches; ++p) {
++            const float y = (static_cast<float>(pos_h[p + 1] - 1) + 0.5f) * (static_cast<float>(G) / ph) - 0.5f;
++            const float x = (static_cast<float>(pos_w[p + 1] - 1) + 0.5f) * (static_cast<float>(G) / pw) - 0.5f;
++            const int y0 = std::max(0, std::min(G - 1, static_cast<int>(std::floor(y)))), y1 = std::min(G - 1, y0 + 1);
++            const int x0 = std::max(0, std::min(G - 1, static_cast<int>(std::floor(x)))), x1 = std::min(G - 1, x0 + 1);
++            const float wy = std::max(0.0f, std::min(1.0f, y - y0)), wx = std::max(0.0f, std::min(1.0f, x - x0));
++            const float w00 = (1.0f - wy) * (1.0f - wx), w01 = (1.0f - wy) * wx, w10 = wy * (1.0f - wx), w11 = wy * wx;
++            const float* p00 = pos_emb_.data() + (static_cast<size_t>(y0) * G + x0) * D;
++            const float* p01 = pos_emb_.data() + (static_cast<size_t>(y0) * G + x1) * D;
++            const float* p10 = pos_emb_.data() + (static_cast<size_t>(y1) * G + x0) * D;
++            const float* p11 = pos_emb_.data() + (static_cast<size_t>(y1) * G + x1) * D;
++            float* dst = pos_add.data() + static_cast<size_t>(p + 1) * D;
++            for (int d = 0; d < D; ++d) dst[d] = w00 * p00[d] + w01 * p01[d] + w10 * p10[d] + w11 * p11[d];
++        }
++        const int sp_dim = hd / 2, n_freq = sp_dim / 2;
++        std::vector<float> rc(static_cast<size_t>(S) * hd), rs(static_cast<size_t>(S) * hd);
++        for (int t = 0; t < S; ++t) {
++            for (int i = 0; i < n_freq; ++i) {
++                const float inv_freq = 1.0f / std::pow(c.rope_theta, static_cast<float>(2 * i) / sp_dim);
++                const float aw = static_cast<float>(pos_w[t]) * inv_freq, ah = static_cast<float>(pos_h[t]) * inv_freq;
++                float* c_ = rc.data() + static_cast<size_t>(t) * hd;
++                float* s_ = rs.data() + static_cast<size_t>(t) * hd;
++                c_[2 * i] = c_[2 * i + 1] = std::cos(aw);
++                s_[2 * i] = s_[2 * i + 1] = std::sin(aw);
++                c_[sp_dim + 2 * i] = c_[sp_dim + 2 * i + 1] = std::cos(ah);
++                s_[sp_dim + 2 * i] = s_[sp_dim + 2 * i + 1] = std::sin(ah);
++            }
++        }
++
++        // Attention scores are processed in blocks of query rows so that a block of [R, S] fits in 256 MiB.
++        const int R = std::max(1, std::min(S, static_cast<int>((256u << 20) / (sizeof(float) * static_cast<size_t>(S)))));
++        Scratch sc;
++        float *d_patch = sc.get(patch_buf.size()), *d_cur = sc.get(static_cast<size_t>(S) * D);
++        float *d_norm = sc.get(static_cast<size_t>(S) * D), *d_q = sc.get(static_cast<size_t>(S) * D);
++        float *d_k = sc.get(static_cast<size_t>(S) * D), *d_v = sc.get(static_cast<size_t>(S) * D);
++        float *d_ao = sc.get(static_cast<size_t>(S) * D), *d_proj = sc.get(static_cast<size_t>(S) * D);
++        float *d_mlp = sc.get(static_cast<size_t>(S) * c.inter), *d_scores = sc.get(static_cast<size_t>(R) * S);
++        float *d_rc = sc.get(rc.size()), *d_rs = sc.get(rs.size()), *d_pos = sc.get(pos_add.size());
++        float *d_mid = sc.get(static_cast<size_t>(n_tok) * c.proj_hidden), *d_out = sc.get(static_cast<size_t>(n_tok) * c.out_hidden);
++        if (!sc.ok) { err = "GPU vision: out of VRAM for a " + std::to_string(img.padded_w) + "x" + std::to_string(img.padded_h) + " picture"; return false; }
++        if (!ok(cudaMemcpyAsync(d_patch, patch_buf.data(), patch_buf.size() * 4, cudaMemcpyHostToDevice, stream_), "patch upload", err) ||
++            !ok(cudaMemcpyAsync(d_pos, pos_add.data(), pos_add.size() * 4, cudaMemcpyHostToDevice, stream_), "pos upload", err) ||
++            !ok(cudaMemcpyAsync(d_rc, rc.data(), rc.size() * 4, cudaMemcpyHostToDevice, stream_), "rope upload", err) ||
++            !ok(cudaMemcpyAsync(d_rs, rs.data(), rs.size() * 4, cudaMemcpyHostToDevice, stream_), "rope upload", err) ||
++            !ok(cudaMemsetAsync(d_cur, 0, static_cast<size_t>(D) * 4, stream_), "cls clear", err)) return false;
++
++        bool good = true;
++        // Patch embedding into rows 1..n_patches, then + position embedding (row 0 = CLS + its position).
++        good = good && linear(d_patch, W("model.visual.backbone.embeddings.patch_embedding.weight"), nullptr, d_cur + D, n_patches, D, patch_in, err);
++        k_add<<<blocks(static_cast<size_t>(S) * D), 256, 0, stream_>>>(d_cur, d_pos, static_cast<size_t>(S) * D);
++        k_layernorm<<<S, 256, 0, stream_>>>(d_cur, W("model.visual.backbone.ln_pre.weight"), W("model.visual.backbone.ln_pre.bias"), d_cur, D, c.ln_eps);
++
++        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
++        const int ld = H * hd;
++        for (int il = 0; good && il < c.layers; ++il) {
++            const std::string p = "model.visual.backbone.layers." + std::to_string(il);
++            k_layernorm<<<S, 256, 0, stream_>>>(d_cur, W(p + ".ln_1.weight"), W(p + ".ln_1.bias"), d_norm, D, c.ln_eps);
++            good = good && linear(d_norm, W(p + ".self_attn.q_proj.weight"), W(p + ".self_attn.q_proj.bias"), d_q, S, D, D, err)
++                        && linear(d_norm, W(p + ".self_attn.k_proj.weight"), W(p + ".self_attn.k_proj.bias"), d_k, S, D, D, err)
++                        && linear(d_norm, W(p + ".self_attn.v_proj.weight"), W(p + ".self_attn.v_proj.bias"), d_v, S, D, D, err);
++            k_rope_2d<<<dim3(H, S), hd / 2, 0, stream_>>>(d_q, d_k, d_rc, d_rs, H, hd);
++            for (int h = 0; good && h < H; ++h) {
++                for (int r0 = 0; good && r0 < S; r0 += R) {
++                    const int rows = std::min(R, S - r0);
++                    const float zero = 0.0f, one = 1.0f;
++                    // scores[rows, S] = scale * Q_h[r0 : r0 + rows] . K_h^T
++                    good = blas_ok(cublasSgemm(blas_, CUBLAS_OP_T, CUBLAS_OP_N, S, rows, hd, &scale,
++                                               d_k + h * hd, ld, d_q + static_cast<size_t>(r0) * ld + h * hd, ld,
++                                               &zero, d_scores, S), "attention scores", err);
++                    if (!good) break;
++                    k_softmax_rows<<<rows, 256, 0, stream_>>>(d_scores, S);
++                    // out_h[r0 : r0 + rows] = P . V_h
++                    good = blas_ok(cublasSgemm(blas_, CUBLAS_OP_N, CUBLAS_OP_N, hd, rows, S, &one,
++                                               d_v + h * hd, ld, d_scores, S,
++                                               &zero, d_ao + static_cast<size_t>(r0) * ld + h * hd, ld), "attention values", err);
++                }
++            }
++            good = good && linear(d_ao, W(p + ".self_attn.out_proj.weight"), W(p + ".self_attn.out_proj.bias"), d_proj, S, D, D, err);
++            k_layerscale_res<<<blocks(static_cast<size_t>(S) * D), 256, 0, stream_>>>(d_cur, d_proj, W(p + ".ls_1.gamma"), S, D);
++            k_layernorm<<<S, 256, 0, stream_>>>(d_cur, W(p + ".ln_2.weight"), W(p + ".ln_2.bias"), d_norm, D, c.ln_eps);
++            good = good && linear(d_norm, W(p + ".mlp.c_fc.weight"), W(p + ".mlp.c_fc.bias"), d_mlp, S, c.inter, D, err);
++            k_gelu_exact<<<blocks(static_cast<size_t>(S) * c.inter), 256, 0, stream_>>>(d_mlp, static_cast<size_t>(S) * c.inter);
++            good = good && linear(d_mlp, W(p + ".mlp.c_proj.weight"), W(p + ".mlp.c_proj.bias"), d_proj, S, D, c.inter, err);
++            k_layerscale_res<<<blocks(static_cast<size_t>(S) * D), 256, 0, stream_>>>(d_cur, d_proj, W(p + ".ls_2.gamma"), S, D);
++        }
++        // Drop CLS; each merged token is 4 consecutive patch rows: [n_tok, 4D] -> proj_in -> GELU -> proj_out.
++        good = good && linear(d_cur + D, W("model.visual.proj_in.weight"), nullptr, d_mid, n_tok, c.proj_hidden, merge * merge * D, err);
++        if (good) k_gelu_exact<<<blocks(static_cast<size_t>(n_tok) * c.proj_hidden), 256, 0, stream_>>>(d_mid, static_cast<size_t>(n_tok) * c.proj_hidden);
++        good = good && linear(d_mid, W("model.visual.proj_out.weight"), nullptr, d_out, n_tok, c.out_hidden, c.proj_hidden, err);
++        if (!good) return false;
++        out.resize(static_cast<size_t>(n_tok) * c.out_hidden);
++        return ok(cudaMemcpyAsync(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost, stream_), "embeddings download", err)
++            && ok(cudaStreamSynchronize(stream_), "vision encode", err)
++            && ok(cudaGetLastError(), "vision kernels", err);
++    }
++
++    void release() {
++        if (w_.empty() && !stream_ && !blas_) return;
++        DeviceScope ds(device_);
++        for (auto& kv : w_) cudaFree(kv.second);
++        w_.clear();
++        if (blas_) { cublasDestroy(blas_); blas_ = nullptr; }
++        if (stream_) { cudaStreamDestroy(stream_); stream_ = nullptr; }
++        loaded = false;
++    }
++
++private:
++    struct DeviceScope {
++        int prev = -1;
++        explicit DeviceScope(int d) { cudaGetDevice(&prev); cudaSetDevice(d); }
++        ~DeviceScope() { if (prev >= 0) cudaSetDevice(prev); }
++    };
++    // Per-image device buffers, freed when the encode returns.
++    struct Scratch {
++        bool ok = true;
++        std::vector<float*> bufs;
++        float* get(size_t n) {
++            float* d = nullptr;
++            if (!ok || cudaMalloc(&d, std::max<size_t>(n, 1) * sizeof(float)) != cudaSuccess) { ok = false; cudaGetLastError(); return nullptr; }
++            bufs.push_back(d);
++            return d;
++        }
++        ~Scratch() { for (float* d : bufs) cudaFree(d); }
++    };
++
++    static unsigned blocks(size_t n) { return static_cast<unsigned>((n + 255) / 256); }
++
++    static bool ok(cudaError_t e, const char* what, std::string& err) {
++        if (e == cudaSuccess) return true;
++        err = std::string("GPU vision ") + what + ": " + cudaGetErrorString(e);
++        return false;
++    }
++    static bool blas_ok(cublasStatus_t s, const char* what, std::string& err) {
++        if (s == CUBLAS_STATUS_SUCCESS) return true;
++        err = std::string("GPU vision ") + what + ": cuBLAS status " + std::to_string(static_cast<int>(s));
++        return false;
++    }
++
++    const float* W(const std::string& name) const {
++        auto it = w_.find(name);
++        return it == w_.end() ? nullptr : it->second;
++    }
++
++    // y[M, N] = x[M, K] . w[N, K]^T (+ b)   (all row-major FP32)
++    bool linear(const float* x, const float* w, const float* b, float* y, int M, int N, int K, std::string& err) {
++        if (!w) { err = "GPU vision: a weight is missing from the Vision shard"; return false; }
++        const float one = 1.0f, zero = 0.0f;
++        if (!blas_ok(cublasSgemm(blas_, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, w, K, x, K, &zero, y, N), "linear", err)) return false;
++        if (b) k_add_bias_rows<<<blocks(static_cast<size_t>(M) * N), 256, 0, stream_>>>(y, b, M, N);
++        return true;
++    }
++
++    int device_ = 0;
++    VisionShardInfo info_;
++    std::vector<float> cls_, cls_pos_, pos_emb_;
++    std::unordered_map<std::string, float*> w_;
++    cudaStream_t stream_ = nullptr;
++    cublasHandle_t blas_ = nullptr;
++};
++
++}  // namespace vitcuda
++}  // namespace ink2

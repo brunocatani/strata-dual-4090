@@ -1,0 +1,149 @@
+diff --git a/terminal/serve/frontend.py b/terminal/serve/frontend.py
+index 694349b..315eb5e 100644
+--- a/terminal/serve/frontend.py
++++ b/terminal/serve/frontend.py
+@@ -1856,6 +1856,11 @@ class OutputParser:
+         what it holds; #4686: so does a call body moved out of the buffer while it streams)."""
+         return not self.buf and not self._held and not self._scan_parts
+ 
++    @property
++    def reasoning(self) -> bool:
++        """The model is writing its thinking: what the thinking budget counts."""
++        return self.state == "reasoning"
++
+     def _ok_at(self, p: int) -> bool:
+         """self.buf[p] would open a call: at the start of a line, outside a code fence and inline code."""
+         snap = self._snap()
+@@ -3068,6 +3073,16 @@ class InklingOutputParser(JsonOutputParser):
+         from serve import inkling_dialect
+         self._dialect = inkling_dialect.InklingDialect()
+ 
++    # The thinking never passes through this parser's own state (it stays "content"): the dialect holds the channel
++    # the model is in and any tag still arriving, so the thinking budget reads both from it.
++    @property
++    def reasoning(self) -> bool:
++        return self._dialect.state == "think"
++
++    @property
++    def clean(self) -> bool:
++        return super().clean and not self._dialect.buf
++
+     def _dispatch(self, chunks: list[tuple[str, str]]) -> list[Event]:
+         out: list[Event] = []
+         for kind, chunk in chunks:
+diff --git a/terminal/serve/inkling_dialect.py b/terminal/serve/inkling_dialect.py
+index 719d380..9194e06 100644
+--- a/terminal/serve/inkling_dialect.py
++++ b/terminal/serve/inkling_dialect.py
+@@ -189,8 +189,8 @@ class InklingDialect:
+         if not chunk:
+             return
+         if self.state == "think":
+-            # Inkling-2-Mini has no thinking mode (off / "none" only): silently discard any raw <|content_thinking|> span.
+-            return
++            # Thinking is on (see normalize_effort): the <|content_thinking|> span is streamed as reasoning.
++            out.append(("reasoning", chunk))
+         elif self.state in ("idle", "text"):
+             out.append(("content", chunk))
+         elif self.state == "header":
+@@ -263,6 +263,15 @@ class InklingDialect:
+         self.state = "idle"
+ 
+ 
++def wrap_up(open_text: bool) -> str:
++    """The thinking budget's wrap-up in Inkling-2-Mini's own tokens (the Qwen form ends in `</think>`, which is plain
++    text here): a closing sentence, then the end of the thinking message. `open_text` opens the answer's text
++    channel, for a request without tools; with tools the model picks text or a call next, as after finish_prompt's
++    empty thinking turn, and a forced call brings its own opener."""
++    text = "\n\nI have thought about this long enough; time to give my answer." + END_MSG
++    return text + MSG_MODEL + CONTENT_TEXT if open_text else text
++
++
+ def force_text(force):
+     """Translate Qwen-style forced tool call opener into Inkling-2-Mini's native invocation prefix."""
+     if not isinstance(force, str):
+@@ -280,24 +289,31 @@ def translate(text: str) -> str:
+     return InklingDialect().feed(text, final=True)
+ 
+ 
+-# ---- thinking mode: Inkling-2-Mini has NO thinking mode (default is off / "none", and that's it) ----
+-DEFAULT_EFFORT = "none"
++# ---- thinking mode: reasoning_effort selects the chat template's effort level; the default is medium ----
++# The model's own default (high) reasoned for 8,000 tokens without answering a 28K-token lookup that medium
++# answered in 140 tokens.
++DEFAULT_EFFORT = "medium"
+ EFFORT = {
+     "none": "none", "off": "none", "no_think": "none", "disabled": "none", "false": "none", "0": "none", "0.0": "none",
++    "minimal": "minimal", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max",
++    "maximum": "max", "ultra": "max",
+ }
+ 
+ 
+ def normalize_effort(value=None) -> str:
+-    """Inkling-2-Mini has no thinking mode: always normalizes to `"none"` (`Thinking effort level: 0`)."""
+-    return DEFAULT_EFFORT
++    if value is False:
++        return "none"
++    if value is None or value == "":
++        return DEFAULT_EFFORT
++    return EFFORT.get(str(value).strip().lower(), DEFAULT_EFFORT)
+ 
+ 
+ def template_kwargs(kwargs: dict) -> dict:
+-    """Normalize kwargs for Inkling-2-Mini's chat_template.jinja: always enforces thinking off (`reasoning_effort="none"`)."""
+     out = dict(kwargs)
+     out.pop("thinking_mode", None)
+-    out["enable_thinking"] = False
+-    out["reasoning_effort"] = DEFAULT_EFFORT
++    effort = "none" if out.get("enable_thinking") is False else normalize_effort(out.get("reasoning_effort"))
++    out["reasoning_effort"] = effort
++    out["enable_thinking"] = effort != "none"
+     return out
+ 
+ 
+@@ -347,6 +363,9 @@ def finish_prompt(prompt: str, *, has_tools: bool = False, forced: bool = False)
+     """
+     if not prompt or forced:
+         return prompt
++    # With thinking on, the model opens its own turn and thinks first; the openers below only apply to effort none.
++    if "Thinking effort level: 0<|end_message|>" not in prompt:
++        return prompt
+     empty_think = f"{MSG_MODEL}{CONTENT_THINK}{END_MSG}"
+     if prompt.endswith((CONTENT_TEXT, CONTENT_TOOL_JSON, CONTENT_TOOL_TEXT, empty_think)):
+         return prompt
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 814f034..33bf052 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -5854,7 +5854,7 @@ class Service:
+                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
+                                             if recover_prompt is not None:
+                                                 break
+-                                if budget and parser.state == "reasoning":
++                                if budget and parser.reasoning:
+                                     thought += 1
+                                     # at a clean point: no tag held back, no character split across tokens
+                                     if thought >= budget and parser.clean and not detok.pending():
+@@ -6020,7 +6020,8 @@ class Service:
+                         # thinking ended, after the blank line the template puts before a call.
+                         if wrap:
+                             budget = st["thinking_budget"] = None
+-                            text = REASONING_WRAP_UP + (force or "")
++                            text = (inkling_dialect.wrap_up(open_text=not tools and not force) if self.inkling
++                                    else REASONING_WRAP_UP) + (force or "")
+                         else:
+                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
+                         force = None
+@@ -7218,7 +7219,11 @@ def make_handler(svc: Service):
+                     self._json(200, svc.mcp.status() if svc.mcp else {"servers": [], "tools": 0})
+                 return
+             if path == "" or (path == "/api-monitor" and svc.api_monitor):
+-                body = (ROOT / "serve" / "web" / ("monitor.html" if path else "index.html")).read_bytes()
++                page = ROOT / "serve" / "web" / ("monitor.html" if path else "index.html")
++                if not page.is_file():                  # the web app (serve/web) is not installed here: the API only
++                    self._json(404, {"error": {"message": "not found"}})
++                    return
++                body = page.read_bytes()
+                 self.send_response(200)
+                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                 if not path:

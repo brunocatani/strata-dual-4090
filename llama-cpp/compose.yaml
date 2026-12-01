@@ -1,0 +1,80 @@
+name: llama-swift-27b
+services:
+  llama:
+    image: llama-server-cuda:620d2225
+    build:
+      context: .
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-25369}:8080"
+    environment:
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+    devices:
+      - nvidia.com/gpu=all
+    volumes:
+      - type: bind
+        source: ./models
+        target: /models
+        read_only: true
+    command:
+      - --model
+      - /models/Swift-1.5-Qwen3.8-27B-Q6_K.gguf
+      - --mmproj
+      - /models/mmproj-Swift-1.5-Qwen3.8-27B-F16.gguf
+      - --alias
+      - swift-q6
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      # Model and KV on the two GPUs only; system RAM holds only the prompt cache.
+      - --gpu-layers
+      - all
+      - --split-mode
+      - layer
+      - --fit
+      - "off"
+      - --load-mode
+      - dio
+      - --cache-ram
+      - "8192"
+      - --ctx-checkpoints
+      - "8"
+      - --flash-attn
+      - "on"
+      - --cache-type-k
+      - q8_0
+      - --cache-type-v
+      - q8_0
+      - --ctx-size
+      - "262144"
+      - --parallel
+      - "1"
+      - --jinja
+      # Sampling from the model card.
+      - --temp
+      - "1.0"
+      - --top-p
+      - "0.95"
+      - --top-k
+      - "20"
+      - --min-p
+      - "0"
+      - --threads
+      - "8"
+      - --metrics
+    init: true
+    restart: "no"
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    shm_size: 256mb
+    stop_grace_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"

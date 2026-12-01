@@ -1,0 +1,81 @@
+name: strata-flash-next
+services:
+  llm:
+    image: strata-flash-next:v0.2.1-extv-352dc9f
+    build:
+      context: .
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-25369}:8080"
+    environment:
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+    devices:
+      - nvidia.com/gpu=all
+    volumes:
+      - type: bind
+        source: ./models
+        target: /models
+        read_only: true
+      # Pack, MTP draft runtime and the learned expert placement.
+      - type: bind
+        source: ./data
+        target: /data
+      - type: bind
+        source: ./config.json
+        target: /etc/strata/config.json
+        read_only: true
+      - type: bind
+        source: ./templates
+        target: /templates
+        read_only: true
+    # Hard cap without swap: if the 262K context outgrows it, the container is killed instead of the
+    # desktop swapping into a freeze. config.json passes the same figure as --memory-limit-mib.
+    mem_limit: 26g
+    memswap_limit: 26g
+    # The experts outside VRAM sit in page-locked RAM.
+    ulimits:
+      memlock: -1
+    cap_drop:
+      - ALL
+    cap_add:
+      - IPC_LOCK
+    init: true
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    shm_size: 2gb
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  # One-time model preparation: docker compose --profile prepare run --rm prepare
+  prepare:
+    profiles: [prepare]
+    image: strata-flash-next:v0.2.1-extv-352dc9f
+    entrypoint: ["/opt/prepare.sh"]
+    volumes:
+      # Writable: the PLE table's header is patched in place.
+      - type: bind
+        source: ./models
+        target: /models
+      - type: bind
+        source: ./data
+        target: /data
+      - type: bind
+        source: ./templates
+        target: /templates
+        read_only: true
+    mem_limit: 8g
+    memswap_limit: 8g
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+    security_opt:
+      - no-new-privileges:true
